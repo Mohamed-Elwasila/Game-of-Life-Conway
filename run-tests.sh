@@ -60,9 +60,13 @@ mkdir -p "$LOG_DIR"
 
 echo -e "${YELLOW}Starting distributed Game of Life test infrastructure...${NC}\n"
 
+# go run leaves its program running
+go build -o ./build/broker ./broker
+go build -o ./build/worker ./worker
+
 # Start broker
 echo -e "${YELLOW}[1/3] Starting broker on port $BROKER_PORT...${NC}"
-go run ./broker -port "$BROKER_PORT" -primary=true -id=broker1 > "$LOG_DIR/broker.log" 2>&1 &
+./build/broker -port "$BROKER_PORT" -primary=true -id=broker1 > "$LOG_DIR/broker.log" 2>&1 &
 BROKER_PID=$!
 
 if ! kill -0 "$BROKER_PID" 2>/dev/null; then
@@ -76,7 +80,7 @@ echo -e "${GREEN}Broker started (PID: $BROKER_PID)${NC}"
 # Start workers
 echo -e "\n${YELLOW}[2/3] Starting workers...${NC}"
 for port in "${WORKER_PORTS[@]}"; do
-    go run ./worker -port "$port" > "$LOG_DIR/worker-$port.log" 2>&1 &
+    ./build/worker -port "$port" > "$LOG_DIR/worker-$port.log" 2>&1 &
     pid=$!
     WORKER_PIDS+=("$pid")
 

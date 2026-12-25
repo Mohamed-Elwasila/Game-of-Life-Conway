@@ -34,6 +34,12 @@ go run . -w 512 -h 512 -turns 1000
 
 Controller flags: `-w`, `-h` (board size), `-t` (threads per worker), `-turns`, `-headless`.
 
+Run the tests, which compare finished boards with the correct ones in `check/images`:
+
+```bash
+make test
+```
+
 Keys while running: `s` saves the current board as a PGM, `p` pauses/resumes, `q` quits.
 
 Node addresses are set in `distributed/stubs.go` (defaults to localhost).

@@ -72,13 +72,13 @@ start-services: start-broker start-workers
 	@sleep 1
 	@$(MAKE) status
 
-start-broker:
+start-broker: $(BUILD_DIR)/broker
 	@mkdir -p $(LOG_DIR) $(PID_DIR)
 	@if [ -f $(PID_DIR)/broker.pid ] && kill -0 $$(cat $(PID_DIR)/broker.pid) 2>/dev/null; then \
 		echo "$(YELLOW)Broker already running (PID: $$(cat $(PID_DIR)/broker.pid))$(NC)"; \
 	else \
 		echo "$(YELLOW)Starting broker on port $(BROKER_PORT)...$(NC)"; \
-		go run ./broker -port $(BROKER_PORT) -primary=true -id=broker1 > $(LOG_DIR)/broker.log 2>&1 & \
+		$(BUILD_DIR)/broker -port $(BROKER_PORT) -primary=true -id=broker1 > $(LOG_DIR)/broker.log 2>&1 & \
 		echo $$! > $(PID_DIR)/broker.pid; \
 		sleep 1; \
 		if kill -0 $$(cat $(PID_DIR)/broker.pid) 2>/dev/null; then \
@@ -91,14 +91,14 @@ start-broker:
 		fi \
 	fi
 
-start-workers:
+start-workers: $(BUILD_DIR)/worker
 	@mkdir -p $(LOG_DIR) $(PID_DIR)
 	@for port in $(WORKER_PORTS); do \
 		if [ -f $(PID_DIR)/worker-$$port.pid ] && kill -0 $$(cat $(PID_DIR)/worker-$$port.pid) 2>/dev/null; then \
 			echo "$(YELLOW)Worker on port $$port already running (PID: $$(cat $(PID_DIR)/worker-$$port.pid))$(NC)"; \
 		else \
 			echo "$(YELLOW)Starting worker on port $$port...$(NC)"; \
-			go run ./worker -port $$port > $(LOG_DIR)/worker-$$port.log 2>&1 & \
+			$(BUILD_DIR)/worker -port $$port > $(LOG_DIR)/worker-$$port.log 2>&1 & \
 			echo $$! > $(PID_DIR)/worker-$$port.pid; \
 			sleep 0.5; \
 			if kill -0 $$(cat $(PID_DIR)/worker-$$port.pid) 2>/dev/null; then \
