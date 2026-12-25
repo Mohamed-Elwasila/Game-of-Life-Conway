@@ -33,8 +33,12 @@ func callWithTimeout(client *rpc.Client, method string, args interface{}, reply 
 }
 
 type BrokerOps struct {
+	// blocks reads during a turn
+	turnMu sync.RWMutex
+
 	mu            sync.RWMutex
 	world         [][]byte
+	threads       int
 	imageWidth    int
 	imageHeight   int
 	currentTurn   int
@@ -52,170 +56,155 @@ type BrokerOps struct {
 }
 
 func (b *BrokerOps) Init(req distributed.BrokerInitRequest, res *distributed.BrokerInitResponse) error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.turnMu.Lock()
+	defer b.turnMu.Unlock()
 
+	b.mu.Lock()
 	b.world = req.World
 	b.imageWidth = req.ImageWidth
 	b.imageHeight = req.ImageHeight
+	b.threads = req.Threads
 	b.currentTurn = 0
 	b.isInitialized = true
-	b.workerClients = make(map[int]*rpc.Client)
+	b.mu.Unlock()
 
-	numWorkers := len(distributed.WorkerAddresses)
-	rowsPerWorker := req.ImageHeight / numWorkers
-
-	for i := 0; i < numWorkers; i++ {
-		startY := i * rowsPerWorker
-		endY := startY + rowsPerWorker
-		if i == numWorkers-1 {
-			endY = req.ImageHeight
-		}
-
-		section := b.world[startY:endY]
-		client, err := rpc.Dial("tcp", distributed.WorkerAddresses[i])
-		if err != nil {
-			log.Printf("Failed to connect to worker %d: %v", i, err)
-			continue
-		}
-
-		initReq := distributed.InitRequest{
-			World:       section,
-			ImageWidth:  req.ImageWidth,
-			ImageHeight: req.ImageHeight,
-			StartY:      startY,
-			EndY:        endY,
-			WorkerID:    i,
-			Threads:     req.Threads,
-		}
-		var initRes distributed.InitResponse
-		// Use 10 second timeout for worker initialization
-		err = callWithTimeout(client, "WorkerOps.Init", initReq, &initRes, 10*time.Second)
-		if err != nil {
-			log.Printf("Failed to initialize worker %d: %v", i, err)
-			client.Close()
-			continue
-		}
-
-		b.workerClients[i] = client
+	if err := b.initWorkers(); err != nil {
+		return err
 	}
-
 	res.Success = true
 	return nil
 }
 
+// needs turnMu held
+func (b *BrokerOps) initWorkers() error {
+	b.closeWorkers()
+
+	numWorkers := len(distributed.WorkerAddresses)
+	rowsPerWorker := b.imageHeight / numWorkers
+	clients := make(map[int]*rpc.Client)
+
+	for i, addr := range distributed.WorkerAddresses {
+		startY := i * rowsPerWorker
+		endY := startY + rowsPerWorker
+		if i == numWorkers-1 {
+			endY = b.imageHeight
+		}
+
+		client, err := rpc.Dial("tcp", addr)
+		if err == nil {
+			clients[i] = client
+			initReq := distributed.InitRequest{
+				World:       b.world[startY:endY],
+				ImageWidth:  b.imageWidth,
+				ImageHeight: b.imageHeight,
+				StartY:      startY,
+				EndY:        endY,
+				WorkerID:    i,
+				Threads:     b.threads,
+			}
+			var initRes distributed.InitResponse
+			err = callWithTimeout(client, "WorkerOps.Init", initReq, &initRes, 10*time.Second)
+		}
+		if err != nil {
+			for _, c := range clients {
+				c.Close()
+			}
+			return fmt.Errorf("failed to initialize worker %d: %v", i, err)
+		}
+	}
+
+	b.mu.Lock()
+	b.workerClients = clients
+	b.mu.Unlock()
+	return nil
+}
+
+func (b *BrokerOps) closeWorkers() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, client := range b.workerClients {
+		client.Close()
+	}
+	b.workerClients = nil
+}
+
 func (b *BrokerOps) ProcessTurn(req distributed.BrokerTurnRequest, res *distributed.BrokerTurnResponse) error {
-	b.mu.RLock()
+	b.turnMu.Lock()
+	defer b.turnMu.Unlock()
+
 	if !b.isInitialized {
-		b.mu.RUnlock()
 		return fmt.Errorf("broker not initialized")
 	}
-	b.mu.RUnlock()
 
-	type workerResult struct {
-		workerID int
-		flipped  []util.Cell
+	flipped, err := b.runTurn(req.TurnNum)
+
+	// restart all workers from the last board
+	const maxRetries = 3
+	for i := 1; err != nil && i <= maxRetries; i++ {
+		log.Printf("Turn %d failed: %v. Restarting it, attempt %d", req.TurnNum, err, i)
+		time.Sleep(500 * time.Millisecond)
+		if err = b.initWorkers(); err == nil {
+			flipped, err = b.runTurn(req.TurnNum)
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("turn %d failed after %d retries: %v", req.TurnNum, maxRetries, err)
 	}
 
-	results := make(chan workerResult, len(b.workerClients))
-	var wg sync.WaitGroup
-
-	for workerID, client := range b.workerClients {
-		wg.Add(1)
-		go func(id int, c *rpc.Client) {
-			defer wg.Done()
-
-			turnReq := distributed.ProcessTurnRequest{TurnNum: req.TurnNum}
-			var turnRes distributed.ProcessTurnResponse
-
-			// Use 5 second timeout for turn processing
-			err := callWithTimeout(c, "WorkerOps.ProcessTurn", turnReq, &turnRes, 5*time.Second)
-			if err != nil {
-				log.Printf("Worker %d failed: %v, attempting recovery", id, err)
-				b.recoverWorker(id)
-				return
-			}
-
-			results <- workerResult{workerID: id, flipped: turnRes.Flipped}
-		}(workerID, client)
+	for _, cell := range flipped {
+		b.world[cell.Y][cell.X] ^= 255
 	}
-
-	wg.Wait()
-	close(results)
-
-	var allFlipped []util.Cell
-	for result := range results {
-		allFlipped = append(allFlipped, result.flipped...)
-	}
-
 	b.mu.Lock()
 	b.currentTurn = req.TurnNum
 	b.mu.Unlock()
 
-	res.Flipped = allFlipped
+	res.Flipped = flipped
 	return nil
 }
 
-func (b *BrokerOps) recoverWorker(workerID int) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	if client, ok := b.workerClients[workerID]; ok {
-		client.Close()
-		delete(b.workerClients, workerID)
+func (b *BrokerOps) runTurn(turn int) ([]util.Cell, error) {
+	type workerResult struct {
+		workerID int
+		flipped  []util.Cell
+		err      error
 	}
 
-	numWorkers := len(distributed.WorkerAddresses)
-	rowsPerWorker := b.imageHeight / numWorkers
-	startY := workerID * rowsPerWorker
-	endY := startY + rowsPerWorker
-	if workerID == numWorkers-1 {
-		endY = b.imageHeight
+	if len(b.workerClients) == 0 {
+		return nil, fmt.Errorf("no workers connected")
+	}
+	results := make(chan workerResult, len(b.workerClients))
+	for workerID, client := range b.workerClients {
+		go func(id int, c *rpc.Client) {
+			var turnRes distributed.ProcessTurnResponse
+			// Use 5 second timeout for turn processing
+			err := callWithTimeout(c, "WorkerOps.ProcessTurn", distributed.ProcessTurnRequest{TurnNum: turn}, &turnRes, 5*time.Second)
+			if err != nil {
+				results <- workerResult{workerID: id, err: err}
+				return
+			}
+			results <- workerResult{workerID: id, flipped: turnRes.Flipped}
+		}(workerID, client)
 	}
 
-	maxRetries := 3
-	for i := 0; i < maxRetries; i++ {
-		time.Sleep(time.Millisecond * 500)
-
-		client, err := rpc.Dial("tcp", distributed.WorkerAddresses[workerID])
-		if err != nil {
-			log.Printf("Retry %d: Failed to reconnect to worker %d: %v", i+1, workerID, err)
-			continue
+	var flipped []util.Cell
+	var firstErr error
+	for range b.workerClients {
+		result := <-results
+		if result.err != nil && firstErr == nil {
+			firstErr = fmt.Errorf("worker %d: %v", result.workerID, result.err)
 		}
-
-		// Create empty section for worker recovery
-		// Worker will resync from neighbors via halo exchange
-		section := make([][]byte, rowsPerWorker)
-		for j := range section {
-			section[j] = make([]byte, b.imageWidth)
-		}
-
-		initReq := distributed.InitRequest{
-			World:       section,
-			ImageWidth:  b.imageWidth,
-			ImageHeight: b.imageHeight,
-			StartY:      startY,
-			EndY:        endY,
-			WorkerID:    workerID,
-			Threads:     4,
-		}
-		var initRes distributed.InitResponse
-		err = client.Call("WorkerOps.Init", initReq, &initRes)
-		if err != nil {
-			log.Printf("Retry %d: Failed to reinitialize worker %d: %v", i+1, workerID, err)
-			client.Close()
-			continue
-		}
-
-		b.workerClients[workerID] = client
-		log.Printf("Successfully recovered worker %d", workerID)
-		return
+		flipped = append(flipped, result.flipped...)
 	}
-
-	log.Printf("Failed to recover worker %d after %d retries", workerID, maxRetries)
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	return flipped, nil
 }
 
 func (b *BrokerOps) GetState(req distributed.BrokerStateRequest, res *distributed.BrokerStateResponse) error {
+	b.turnMu.RLock()
+	defer b.turnMu.RUnlock()
+
 	b.mu.RLock()
 	if !b.isInitialized {
 		b.mu.RUnlock()
@@ -271,6 +260,9 @@ func (b *BrokerOps) GetState(req distributed.BrokerStateRequest, res *distribute
 }
 
 func (b *BrokerOps) GetAlive(req distributed.BrokerAliveRequest, res *distributed.BrokerAliveResponse) error {
+	b.turnMu.RLock()
+	defer b.turnMu.RUnlock()
+
 	b.mu.RLock()
 	if !b.isInitialized {
 		b.mu.RUnlock()
@@ -331,6 +323,9 @@ func (b *BrokerOps) GetAlive(req distributed.BrokerAliveRequest, res *distribute
 }
 
 func (b *BrokerOps) Shutdown(req distributed.BrokerShutdownRequest, res *distributed.BrokerShutdownResponse) error {
+	b.turnMu.Lock()
+	defer b.turnMu.Unlock()
+
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
