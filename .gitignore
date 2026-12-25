@@ -1,5 +1,8 @@
 # Build artifacts
 build/
+/gameoflife
+/broker/broker
+/worker/worker
 *.exe
 *.exe~
 *.dll
@@ -14,6 +17,7 @@ pids/
 # Coverage reports
 coverage.out
 coverage.html
+trace.out
 
 # Output files
 out/*.pgm
