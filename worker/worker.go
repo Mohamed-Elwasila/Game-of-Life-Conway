@@ -34,12 +34,11 @@ type WorkerOps struct {
 		bottomClient *rpc.Client
 		mu           sync.RWMutex
 	}
-	// Synchronization for halo exchange
-	haloMu            sync.Mutex
-	haloTurn          int
-	topHaloReceived   bool
-	bottomHaloReceived bool
-	haloCond          *sync.Cond
+	// halos can arrive early
+	topHaloTurn    int
+	bottomHaloTurn int
+	haloCond       *sync.Cond
+	generation     int
 }
 
 func (w *WorkerOps) Init(req distributed.InitRequest, res *distributed.InitResponse) error {
@@ -64,11 +63,11 @@ func (w *WorkerOps) Init(req distributed.InitRequest, res *distributed.InitRespo
 	w.topHalo = make([]byte, w.imageWidth)
 	w.bottomHalo = make([]byte, w.imageWidth)
 
-	// Initialize halo synchronization
-	w.haloCond = sync.NewCond(&w.haloMu)
-	w.haloTurn = 0
-	w.topHaloReceived = false
-	w.bottomHaloReceived = false
+	w.topHaloTurn = 0
+	w.bottomHaloTurn = 0
+
+	w.generation++
+	w.haloCond.Broadcast()
 
 	numWorkers := len(distributed.WorkerAddresses)
 	if w.workerID > 0 {
@@ -82,11 +81,27 @@ func (w *WorkerOps) Init(req distributed.InitRequest, res *distributed.InitRespo
 		w.neighbors.bottom = distributed.WorkerAddresses[0]
 	}
 
+	w.closeNeighbors()
+
 	// Don't connect to neighbors immediately - wait until first ProcessTurn
 	// This avoids connection failures if neighbors aren't initialized yet
 
 	res.Success = true
 	return nil
+}
+
+func (w *WorkerOps) closeNeighbors() {
+	w.neighborClients.mu.Lock()
+	defer w.neighborClients.mu.Unlock()
+
+	if w.neighborClients.topClient != nil {
+		w.neighborClients.topClient.Close()
+		w.neighborClients.topClient = nil
+	}
+	if w.neighborClients.bottomClient != nil {
+		w.neighborClients.bottomClient.Close()
+		w.neighborClients.bottomClient = nil
+	}
 }
 
 func (w *WorkerOps) connectToNeighbors() {
@@ -155,42 +170,19 @@ func (w *WorkerOps) reconnectNeighbor(isTop bool) {
 
 func (w *WorkerOps) ReceiveHalo(req distributed.HaloRequest, res *distributed.HaloResponse) error {
 	w.mu.Lock()
+	defer w.mu.Unlock()
+
 	if req.IsTop {
 		copy(w.topHalo, req.Row)
-		log.Printf("Worker %d: received top halo for turn %d, len=%d, non-zero=%d",
-			w.workerID, req.TurnNum, len(req.Row), countNonZero(req.Row))
+		w.topHaloTurn = req.TurnNum
 	} else {
 		copy(w.bottomHalo, req.Row)
-		log.Printf("Worker %d: received bottom halo for turn %d, len=%d, non-zero=%d",
-			w.workerID, req.TurnNum, len(req.Row), countNonZero(req.Row))
+		w.bottomHaloTurn = req.TurnNum
 	}
-	w.mu.Unlock()
-
-	// Signal that a halo has been received for the current turn
-	// Only set flag if this halo is for the current or a future turn
-	w.haloMu.Lock()
-	if req.TurnNum >= w.haloTurn {
-		if req.IsTop {
-			w.topHaloReceived = true
-		} else {
-			w.bottomHaloReceived = true
-		}
-		w.haloCond.Broadcast()
-	}
-	w.haloMu.Unlock()
+	w.haloCond.Broadcast()
 
 	res.Success = true
 	return nil
-}
-
-func countNonZero(row []byte) int {
-	count := 0
-	for _, b := range row {
-		if b != 0 {
-			count++
-		}
-	}
-	return count
 }
 
 func (w *WorkerOps) GetHaloRow(req distributed.GetHaloRowRequest, res *distributed.GetHaloRowResponse) error {
@@ -293,15 +285,9 @@ func (w *WorkerOps) ProcessTurn(req distributed.ProcessTurnRequest, res *distrib
 	bottomRow := make([]byte, w.imageWidth)
 	copy(topRow, w.world[0])
 	copy(bottomRow, w.world[len(w.world)-1])
+	generation := w.generation
 
 	w.mu.Unlock()
-
-	// Reset halo receive flags for this turn
-	w.haloMu.Lock()
-	w.haloTurn = req.TurnNum
-	w.topHaloReceived = false
-	w.bottomHaloReceived = false
-	w.haloMu.Unlock()
 
 	// Push-based halo exchange: send our border rows to neighbors
 	var wg sync.WaitGroup
@@ -360,18 +346,15 @@ func (w *WorkerOps) ProcessTurn(req distributed.ProcessTurnRequest, res *distrib
 	// Wait for our sends to complete
 	wg.Wait()
 
-	// Wait until we've received both halos from our neighbors
-	w.haloMu.Lock()
-	for !w.topHaloReceived || !w.bottomHaloReceived {
-		w.haloCond.Wait()
-	}
-	w.haloMu.Unlock()
-
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	log.Printf("Worker %d: turn %d, starting computation. topHalo non-zero=%d, bottomHalo non-zero=%d, world rows=%d",
-		w.workerID, req.TurnNum, countNonZero(w.topHalo), countNonZero(w.bottomHalo), len(w.world))
+	for w.generation == generation && (w.topHaloTurn != req.TurnNum || w.bottomHaloTurn != req.TurnNum) {
+		w.haloCond.Wait()
+	}
+	if w.generation != generation {
+		return fmt.Errorf("turn %d was abandoned: the worker was initialized again", req.TurnNum)
+	}
 
 	// Use nextWorld as the write buffer (double-buffering)
 	var flipped []util.Cell
@@ -419,17 +402,7 @@ func (w *WorkerOps) GetState(req distributed.GetStateRequest, res *distributed.G
 }
 
 func (w *WorkerOps) Shutdown(req struct{}, res *struct{}) error {
-	w.neighborClients.mu.Lock()
-	defer w.neighborClients.mu.Unlock()
-
-	if w.neighborClients.topClient != nil {
-		w.neighborClients.topClient.Close()
-		w.neighborClients.topClient = nil
-	}
-	if w.neighborClients.bottomClient != nil {
-		w.neighborClients.bottomClient.Close()
-		w.neighborClients.bottomClient = nil
-	}
+	w.closeNeighbors()
 
 	log.Println("Worker shutting down, closed neighbor connections")
 	return nil
@@ -440,6 +413,7 @@ func main() {
 	flag.Parse()
 
 	worker := new(WorkerOps)
+	worker.haloCond = sync.NewCond(&worker.mu)
 	err := rpc.Register(worker)
 	if err != nil {
 		log.Fatal("Failed to register worker:", err)

@@ -12,6 +12,8 @@ A distributed implementation of Conway's Game of Life in Go, using RPC to split 
 
 Workers keep the actual board state. The broker only asks for the full board when it needs it, e.g. for snapshots or alive-cell counts. There's also a primary/backup broker setup with heartbeat-based leader election, so if the primary goes down a backup takes over.
 
+If a worker fails during a turn, the broker gives every worker the board from the last finished turn and plays the turn again. If the broker fails, the controller does the same with a backup broker.
+
 ## Running it
 
 Requires Go and SDL2.
@@ -31,6 +33,12 @@ go run . -w 512 -h 512 -turns 1000
 ```
 
 Controller flags: `-w`, `-h` (board size), `-t` (threads per worker), `-turns`, `-headless`.
+
+Run the tests, which compare finished boards with the correct ones in `check/images`:
+
+```bash
+make test
+```
 
 Keys while running: `s` saves the current board as a PGM, `p` pauses/resumes, `q` quits.
 

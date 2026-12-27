@@ -2,6 +2,7 @@ package gol
 
 import (
 	"fmt"
+	"log"
 	"net/rpc"
 	"sync"
 	"time"
@@ -151,6 +152,30 @@ func savePgm(p Params, c distributorChannels, world [][]byte, turn int) {
 	c.events <- ImageOutputComplete{CompletedTurns: turn, Filename: fmt.Sprintf("%dx%dx%d", p.ImageWidth, p.ImageHeight, turn)}
 }
 
+func connectToBroker(p Params, world [][]byte, addrs []string) (*rpc.Client, error) {
+	var lastErr error
+	for _, addr := range addrs {
+		client, err := rpc.Dial("tcp", addr)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		initReq := distributed.BrokerInitRequest{
+			World:       world,
+			ImageWidth:  p.ImageWidth,
+			ImageHeight: p.ImageHeight,
+			Threads:     p.Threads,
+		}
+		var initRes distributed.BrokerInitResponse
+		if err = client.Call("BrokerOps.Init", initReq, &initRes); err == nil {
+			return client, nil
+		}
+		client.Close()
+		lastErr = err
+	}
+	return nil, lastErr
+}
+
 // distributor divides the work between workers and interacts with other goroutines.
 func distributor(p Params, c distributorChannels) {
 
@@ -168,34 +193,14 @@ func distributor(p Params, c distributorChannels) {
 
 	c.events <- StateChange{turn, Executing}
 
-	var client *rpc.Client
-	var err error
-
 	brokerAddrs := []string{distributed.BrokerAddress}
 	brokerAddrs = append(brokerAddrs, distributed.BackupBrokerAddresses...)
 
-	for _, addr := range brokerAddrs {
-		client, err = rpc.Dial("tcp", addr)
-		if err == nil {
-			break
-		}
-	}
-	if client == nil {
-		panic("Failed to connect to any broker")
-	}
-	defer client.Close()
-
-	initReq := distributed.BrokerInitRequest{
-		World:       world,
-		ImageWidth:  p.ImageWidth,
-		ImageHeight: p.ImageHeight,
-		Threads:     p.Threads,
-	}
-	var initRes distributed.BrokerInitResponse
-	err = client.Call("BrokerOps.Init", initReq, &initRes)
+	client, err := connectToBroker(p, world, brokerAddrs)
 	if err != nil {
-		panic(fmt.Sprintf("Failed to initialize broker: %v", err))
+		panic(fmt.Sprintf("Failed to start on any broker: %v", err))
 	}
+	defer func() { client.Close() }()
 
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
@@ -209,6 +214,9 @@ func distributor(p Params, c distributorChannels) {
 		for {
 			select {
 			case <-ticker.C:
+				mu.RLock()
+				client := client
+				mu.RUnlock()
 				var aliveRes distributed.BrokerAliveResponse
 				err := client.Call("BrokerOps.GetAlive", distributed.BrokerAliveRequest{}, &aliveRes)
 				if err == nil {
@@ -284,25 +292,25 @@ func distributor(p Params, c distributorChannels) {
 		var turnRes distributed.BrokerTurnResponse
 		err := client.Call("BrokerOps.ProcessTurn", turnReq, &turnRes)
 		if err != nil {
-			for i, addr := range brokerAddrs {
-				if i == 0 {
-					continue
-				}
-				newClient, err := rpc.Dial("tcp", addr)
-				if err == nil {
-					client.Close()
-					client = newClient
-					var healthRes distributed.BrokerHealthResponse
-					err = client.Call("BrokerOps.Health", distributed.BrokerHealthRequest{}, &healthRes)
-					if err == nil && healthRes.Healthy {
-						break
-					}
-				}
+			// retry on a backup broker
+			log.Printf("Turn %d failed: %v. Trying another broker", t+1, err)
+			newClient, connectErr := connectToBroker(p, world, brokerAddrs)
+			if connectErr == nil {
+				mu.Lock()
+				client.Close()
+				client = newClient
+				mu.Unlock()
+				turnRes = distributed.BrokerTurnResponse{}
+				err = client.Call("BrokerOps.ProcessTurn", turnReq, &turnRes)
 			}
-			continue
+			if err != nil {
+				log.Printf("Stopping after turn %d: %v", t, err)
+				break
+			}
 		}
 
 		for _, cell := range turnRes.Flipped {
+			world[cell.Y][cell.X] ^= 255
 			c.events <- CellFlipped{CompletedTurns: t + 1, Cell: cell}
 		}
 
